@@ -10,156 +10,282 @@
 //	Headers:
 // -----------------------------------------------------------------------------
 
+#if SPARKLE_BUILD_UI_BITS
+
 #import "SUUpdateAlert.h"
 
 #import "SUHost.h"
-#import <WebKit/WebKit.h>
+#import "SUWebView.h"
+#import "SUWKWebView.h"
+#import "SULegacyWebView.h"
 
 #import "SUConstants.h"
 #import "SULog.h"
 #import "SULocalizations.h"
 #import "SUAppcastItem.h"
+#import "SPUDownloadData.h"
 #import "SUApplicationInfo.h"
-#import "SUSystemUpdateInfo.h"
+#import "SPUUpdaterSettings.h"
 #import "SUTouchBarForwardDeclarations.h"
 #import "SUTouchBarButtonGroup.h"
+#import "SPUXPCServiceInfo.h"
+#import "SPUUserUpdateState.h"
 
 static NSString *const SUUpdateAlertTouchBarIndentifier = @"" SPARKLE_BUNDLE_IDENTIFIER ".SUUpdateAlert";
 
-// WebKit protocols are not explicitly declared until 10.11 SDK, so
-// declare dummy protocols to keep the build working on earlier SDKs.
-#if __MAC_OS_X_VERSION_MAX_ALLOWED < 101100
-@protocol WebFrameLoadDelegate <NSObject>
-@end
-@protocol WebPolicyDelegate <NSObject>
-@end
-#endif
-
-@interface SUUpdateAlert () <WebFrameLoadDelegate, WebPolicyDelegate, NSTouchBarDelegate>
+@interface SUUpdateAlert () <NSTouchBarDelegate>
 
 @property (strong) SUAppcastItem *updateItem;
 @property (strong) SUHost *host;
-@property (strong) void(^completionBlock)(SUUpdateAlertChoice);
+@property (nonatomic) BOOL allowsAutomaticUpdates;
+@property (nonatomic, copy, nullable) void(^completionBlock)(SPUUserUpdateChoice);
+@property (nonatomic) SPUUserUpdateState *state;
 
 @property (strong) NSProgressIndicator *releaseNotesSpinner;
-@property (assign) BOOL webViewFinishedLoading;
 
-@property (weak) IBOutlet WebView *releaseNotesView;
 @property (weak) IBOutlet NSView *releaseNotesContainerView;
+@property (weak) IBOutlet NSBox *releaseNotesBoxView;
 @property (weak) IBOutlet NSTextField *descriptionField;
 @property (weak) IBOutlet NSButton *automaticallyInstallUpdatesButton;
 @property (weak) IBOutlet NSButton *installButton;
 @property (weak) IBOutlet NSButton *skipButton;
 @property (weak) IBOutlet NSButton *laterButton;
 
+@property (strong) NSBox *darkBackgroundView;
+@property (assign) BOOL observingAppearance;
+
+@property (nonatomic) id<SUWebView> webView;
+
 @end
 
 @implementation SUUpdateAlert
 
-@synthesize completionBlock;
+@synthesize completionBlock = _completionBlock;
+@synthesize state = _state;
 @synthesize versionDisplayer;
 
 @synthesize updateItem;
 @synthesize host;
+@synthesize allowsAutomaticUpdates = _allowsAutomaticUpdates;
 
 @synthesize releaseNotesSpinner;
-@synthesize webViewFinishedLoading;
 
-@synthesize releaseNotesView;
 @synthesize releaseNotesContainerView;
+@synthesize releaseNotesBoxView = _releaseNotesBoxView;
 @synthesize descriptionField;
 @synthesize automaticallyInstallUpdatesButton;
 @synthesize installButton;
 @synthesize skipButton;
 @synthesize laterButton;
 
-- (instancetype)initWithAppcastItem:(SUAppcastItem *)item host:(SUHost *)aHost completionBlock:(void (^)(SUUpdateAlertChoice))block
+@synthesize darkBackgroundView = _darkBackgroundView;
+@synthesize observingAppearance;
+
+@synthesize webView = _webView;
+
+- (instancetype)initWithAppcastItem:(SUAppcastItem *)item state:(SPUUserUpdateState *)state host:(SUHost *)aHost versionDisplayer:(id <SUVersionDisplay>)aVersionDisplayer completionBlock:(void (^)(SPUUserUpdateChoice))block
 {
     self = [super initWithWindowNibName:@"SUUpdateAlert"];
-	if (self)
-	{
-        self.completionBlock = block;
+    if (self != nil) {
         host = aHost;
         updateItem = item;
+        versionDisplayer = aVersionDisplayer;
+        
+        _state = state;
+        _completionBlock = [block copy];
+        
+        SPUUpdaterSettings *updaterSettings = [[SPUUpdaterSettings alloc] initWithHostBundle:host.bundle];
+        _allowsAutomaticUpdates = updaterSettings.allowsAutomaticUpdates && updaterSettings.automaticallyChecksForUpdates && !item.informationOnlyUpdate;
         [self setShouldCascadeWindows:NO];
-
-        // Alex: This dummy line makes sure that the binary is linked against WebKit.
-        // The SUUpdateAlert.xib file contains a WebView and if we don't link against WebKit,
-        // we will get a runtime crash when decoding the NIB. It is better to get a link error.
-        [WebView MIMETypesShownAsHTML];
     }
     return self;
 }
 
 - (NSString *)description { return [NSString stringWithFormat:@"%@ <%@>", [self class], [self.host bundlePath]]; }
 
-- (void)disableKeyboardShortcutForInstallButton {
-    self.installButton.keyEquivalent = @"";
+- (void)setInstallButtonFocus:(BOOL)focus
+{
+    if (focus) {
+        self.installButton.keyEquivalent = @"\r";
+    } else {
+        self.installButton.keyEquivalent = @"";
+    }
 }
 
-- (void)endWithSelection:(SUUpdateAlertChoice)choice
+- (void)endWithSelection:(SPUUserUpdateChoice)choice
 {
-    [self.releaseNotesView stopLoading:self];
-    [self.releaseNotesView setFrameLoadDelegate:nil];
-    [self.releaseNotesView setPolicyDelegate:nil];
-    [self.releaseNotesView removeFromSuperview]; // Otherwise it gets sent Esc presses (why?!) and gets very confused.
+    [self.webView stopLoading];
+    [self.webView.view removeFromSuperview]; // Otherwise it gets sent Esc presses (why?!) and gets very confused.
     [self close];
-    self.completionBlock(choice);
-    self.completionBlock = nil;
+    
+    if (self.completionBlock != nil) {
+        self.completionBlock(choice);
+        self.completionBlock = nil;
+    }
 }
 
 - (IBAction)installUpdate:(id)__unused sender
 {
-    [self endWithSelection:SUInstallUpdateChoice];
+    [self endWithSelection:SPUUserUpdateChoiceInstall];
 }
 
 - (IBAction)openInfoURL:(id)__unused sender
 {
-    [self endWithSelection:SUOpenInfoURLChoice];
+    NSURL *infoURL = self.updateItem.infoURL;
+    assert(infoURL);
+    
+    [[NSWorkspace sharedWorkspace] openURL:infoURL];
+    
+    [self endWithSelection:SPUUserUpdateChoiceDismiss];
 }
 
 - (IBAction)skipThisVersion:(id)__unused sender
 {
-    [self endWithSelection:SUSkipThisVersionChoice];
+    if (self.updateItem.majorUpgrade) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.informativeText = SULocalizedString(@"Skipping this major upgrade will opt out of alerts for future updates.", nil);
+        alert.messageText = SULocalizedString(@"Are you sure you want to skip this upgrade?", nil);
+        
+        [alert addButtonWithTitle:SULocalizedString(@"Skip Upgrade", nil)];
+        [alert addButtonWithTitle:SULocalizedString(@"Don't Skip", nil)];
+        
+        [alert beginSheetModalForWindow:(NSWindow * _Nonnull)self.window completionHandler:^(NSModalResponse response) {
+            if (response == NSAlertFirstButtonReturn) {
+                [self endWithSelection:SPUUserUpdateChoiceSkip];
+            }
+        }];
+    } else {
+        [self endWithSelection:SPUUserUpdateChoiceSkip];
+    }
 }
 
 - (IBAction)remindMeLater:(id)__unused sender
 {
-    [self endWithSelection:SURemindMeLaterChoice];
+    [self endWithSelection:SPUUserUpdateChoiceDismiss];
 }
 
 - (void)displayReleaseNotes
 {
-    self.releaseNotesView.preferencesIdentifier = SUBundleIdentifier;
-    WebPreferences *prefs = [self.releaseNotesView preferences];
-    prefs.plugInsEnabled = NO;
-    prefs.javaEnabled = NO;
-    prefs.javaScriptEnabled = [self.host boolForInfoDictionaryKey:SUEnableJavaScriptKey];
-    self.releaseNotesView.frameLoadDelegate = self;
-    self.releaseNotesView.policyDelegate = self;
-    
-    // Set the default font
-    // "-apple-system-font" is a reference to the system UI font. "-apple-system" is the new recommended token, but for backward compatibility we can't use it.
-    prefs.standardFontFamily = @"-apple-system-font";
-    prefs.defaultFontSize = (int)[NSFont systemFontSize];
+    [self adaptReleaseNotesAppearance];
 
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 101400
+    if (@available(macOS 10.14, *)) {
+        if (!self.observingAppearance) {
+            [self.webView.view addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:nil];
+            self.observingAppearance = YES;
+        }
+    }
+#endif
+    
     // Stick a nice big spinner in the middle of the web view until the page is loaded.
-    NSRect frame = [[self.releaseNotesView superview] frame];
+    NSRect frame = [[self.webView.view superview] frame];
     self.releaseNotesSpinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(NSMidX(frame) - 16, NSMidY(frame) - 16, 32, 32)];
     [self.releaseNotesSpinner setStyle:NSProgressIndicatorSpinningStyle];
     [self.releaseNotesSpinner startAnimation:self];
-    self.webViewFinishedLoading = NO;
-    [[self.releaseNotesView superview] addSubview:self.releaseNotesSpinner];
-
-    // If there's a release notes URL, load it; otherwise, just stick the contents of the description into the web view.
-	if ([self.updateItem releaseNotesURL])
+    [[self.webView.view superview] addSubview:self.releaseNotesSpinner];
+    
+    // If there's no release notes URL, just stick the contents of the description into the web view
+    // Otherwise we'll wait until the client wants us to show release notes
+	if (self.updateItem.releaseNotesURL == nil)
 	{
-        [[self.releaseNotesView mainFrame] loadRequest:[NSURLRequest requestWithURL:[self.updateItem releaseNotesURL] cachePolicy:NSURLRequestReloadIgnoringCacheData timeoutInterval:30]];
-	}
-	else
-	{
-        [[self.releaseNotesView mainFrame] loadHTMLString:[self.updateItem itemDescription] baseURL:nil];
+        NSString *itemDescription = self.updateItem.itemDescription;
+        if (itemDescription != nil) {
+            __weak __typeof__(self) weakSelf = self;
+            [self.webView loadHTMLString:itemDescription baseURL:nil completionHandler:^(NSError * _Nullable error) {
+                if (error != nil) {
+                    SULog(SULogLevelError, @"Failed to load HTML string from web view: %@", error);
+                }
+                [weakSelf stopReleaseNotesSpinner];
+            }];
+        }
     }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(__attribute__((unused)) NSDictionary<NSKeyValueChangeKey,id> *)change context:(__attribute__((unused)) void *)context {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 101400
+    if (@available(macOS 10.14, *)) {
+        if (object == self.webView.view && [keyPath isEqualToString:@"effectiveAppearance"]) {
+            [self adaptReleaseNotesAppearance];
+        }
+    }
+#endif
+}
+
+- (void)dealloc {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 101400
+    if (@available(macOS 10.14, *)) {
+        if (self.observingAppearance) {
+            [self.webView.view removeObserver:self forKeyPath:@"effectiveAppearance"];
+            self.observingAppearance = NO;
+        }
+    }
+#endif
+}
+
+- (void)adaptReleaseNotesAppearance
+{
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 101400
+    if (@available(macOS 10.14, *))
+    {
+        NSAppearanceName bestAppearance = [self.webView.view.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+        if ([bestAppearance isEqualToString:NSAppearanceNameDarkAqua])
+        {
+            // Remove web view background...
+            [self.webView setDrawsBackground:NO];
+            // ... and use NSBox to get the dynamically colored background
+            if (self.darkBackgroundView == nil)
+            {
+                self.darkBackgroundView = [[NSBox alloc] initWithFrame:self.webView.view.frame];
+                self.darkBackgroundView.boxType = NSBoxCustom;
+                self.darkBackgroundView.fillColor = [NSColor textBackgroundColor];
+                self.darkBackgroundView.borderColor = [NSColor clearColor];
+                // Using auto-resizing mask instead of contraints works well enough
+                self.darkBackgroundView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                [self.webView.view.superview addSubview:self.darkBackgroundView positioned:NSWindowBelow relativeTo:self.webView.view];
+                
+                // The release note user stylesheet will not adjust to the user changing the theme until adaptReleaseNoteAppearance is called again.
+                // So lock the appearance of the background to keep the text readable if the system theme changes.
+                self.darkBackgroundView.appearance = self.darkBackgroundView.effectiveAppearance;
+            }
+        }
+        else
+        {
+            // Restore standard dark on light appearance
+            [self.darkBackgroundView removeFromSuperview];
+            self.darkBackgroundView = nil;
+            [self.webView setDrawsBackground:YES];
+        }
+    }
+#endif
+}
+
+- (void)showUpdateReleaseNotesWithDownloadData:(SPUDownloadData *)downloadData
+{
+    NSURL *baseURL = self.updateItem.releaseNotesURL.URLByDeletingLastPathComponent;
+    // If a MIME type isn't provided, we will pick html as the default, as opposed to plain text. Questionable decision..
+    NSString *chosenMIMEType = (downloadData.MIMEType != nil) ? downloadData.MIMEType : @"text/html";
+    // We'll pick utf-8 as the default text encoding name if one isn't provided which I think is reasonable
+    NSString *chosenTextEncodingName = (downloadData.textEncodingName != nil) ? downloadData.textEncodingName : @"utf-8";
+    
+    __weak __typeof__(self) weakSelf = self;
+    [self.webView loadData:downloadData.data MIMEType:chosenMIMEType textEncodingName:chosenTextEncodingName baseURL:baseURL completionHandler:^(NSError * _Nullable error) {
+        if (error != nil) {
+            SULog(SULogLevelError, @"Failed to load data from web view: %@", error);
+        }
+        [weakSelf stopReleaseNotesSpinner];
+    }];
+}
+
+- (void)showReleaseNotesFailedToDownload
+{
+    [self stopReleaseNotesSpinner];
+}
+
+- (void)stopReleaseNotesSpinner
+{
+    [self.releaseNotesSpinner stopAnimation:self];
+    [self.releaseNotesSpinner setHidden:YES];
 }
 
 - (BOOL)showsReleaseNotes
@@ -176,15 +302,38 @@ static NSString *const SUUpdateAlertTouchBarIndentifier = @"" SPARKLE_BUNDLE_IDE
         return [shouldShowReleaseNotes boolValue];
 }
 
-- (BOOL)allowsAutomaticUpdates
-{
-    return [SUSystemUpdateInfo systemAllowsAutomaticUpdatesForHost:self.host]
-            && !self.updateItem.isInformationOnlyUpdate;
-}
-
 - (void)windowDidLoad
 {
     BOOL showReleaseNotes = [self showsReleaseNotes];
+    
+    if (showReleaseNotes) {
+        NSURL *colorStyleURL = [[NSBundle bundleForClass:[self class]] URLForResource:@"ReleaseNotesColorStyle" withExtension:@"css"];
+        
+        // "-apple-system-font" is a reference to the system UI font. "-apple-system" is the new recommended token, but for backward compatibility we can't use it.
+        NSString *defaultFontFamily = @"-apple-system-font";
+        int defaultFontSize = (int)[NSFont systemFontSize];
+        
+        BOOL javaScriptEnabled = [self.host boolForInfoDictionaryKey:SUEnableJavaScriptKey];
+        
+        // WKWebView has a bug where it won't work in loading local HTML content in sandboxed apps that do not have an outgoing network entitlement
+        // FB6993802: https://twitter.com/sindresorhus/status/1160577243929878528 | https://github.com/feedback-assistant/reports/issues/1
+        // If the developer is using the downloader XPC service, they are very most likely are a) sandboxed b) do not use outgoing network entitlement.
+        // In this case, fall back to legacy WebKit view.
+        // (In theory it is possible for a non-sandboxed app or sandboxed app with outgoing network entitlement to use the XPC service, it's just pretty unlikely. And falling back to a legacy web view would not be too harmful in those cases).
+        BOOL useWKWebView = !SPUXPCServiceExists(@DOWNLOADER_BUNDLE_ID);
+        
+        if (useWKWebView) {
+            self.webView = [[SUWKWebView alloc] initWithColorStyleSheetLocation:colorStyleURL fontFamily:defaultFontFamily fontPointSize:defaultFontSize javaScriptEnabled:javaScriptEnabled];
+        } else {
+            self.webView = [[SULegacyWebView alloc] initWithColorStyleSheetLocation:colorStyleURL fontFamily:defaultFontFamily fontPointSize:defaultFontSize javaScriptEnabled:javaScriptEnabled];
+        }
+        
+        NSView *boxContentView = self.releaseNotesBoxView.contentView;
+        [boxContentView addSubview:self.webView.view];
+        
+        self.webView.view.frame = boxContentView.bounds;
+        self.webView.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    }
 
     [self.window setFrameAutosaveName: showReleaseNotes ? @"SUUpdateAlert" : @"SUUpdateAlertSmall" ];
 
@@ -192,7 +341,7 @@ static NSString *const SUUpdateAlertTouchBarIndentifier = @"" SPARKLE_BUNDLE_IDE
         [self.window setLevel:NSFloatingWindowLevel]; // This means the window will float over all other apps, if our app is switched out ?!
     }
 
-    if (self.updateItem.isInformationOnlyUpdate) {
+    if (self.updateItem.informationOnlyUpdate) {
         [self.installButton setTitle:SULocalizedString(@"Learn More...", @"Alternate title for 'Install Update' button when there's no download in RSS feed.")];
         [self.installButton setAction:@selector(openInfoURL:)];
     }
@@ -207,18 +356,41 @@ static NSString *const SUUpdateAlertTouchBarIndentifier = @"" SPARKLE_BUNDLE_IDE
         [self.releaseNotesContainerView removeFromSuperview];
     }
     
+    // NOTE: The code below for deciding what buttons to hide is complex! Due to array of feature configurations :)
+    
     // When we show release notes, it looks ugly if the install buttons are not closer to the release notes view
     // However when we don't show release notes, it looks ugly if the install buttons are too close to the description field. Shrugs.
-    if (showReleaseNotes && ![self allowsAutomaticUpdates]) {
-        NSLayoutConstraint *skipButtonToReleaseNotesContainerConstraint = [NSLayoutConstraint constraintWithItem:self.skipButton attribute:NSLayoutAttributeTop relatedBy:NSLayoutRelationEqual toItem:self.releaseNotesContainerView attribute:NSLayoutAttributeBottom multiplier:1.0 constant:12.0];
+    if (!self.allowsAutomaticUpdates) {
+        if (showReleaseNotes) {
+            // Fix constraints so that buttons aren't far away from web view when we hide the automatic updates check box
+            NSLayoutConstraint *skipButtonToReleaseNotesContainerConstraint = [NSLayoutConstraint constraintWithItem:self.skipButton attribute:NSLayoutAttributeTop relatedBy:NSLayoutRelationEqual toItem:self.releaseNotesContainerView attribute:NSLayoutAttributeBottom multiplier:1.0 constant:12.0];
+            
+            [self.window.contentView addConstraint:skipButtonToReleaseNotesContainerConstraint];
+            
+            [self.automaticallyInstallUpdatesButton removeFromSuperview];
+        } else {
+            // Disable automatic install updates option if the developer wishes for it in Info.plist
+            // If we are showing release notes, this button will be hidden instead
+            self.automaticallyInstallUpdatesButton.enabled = NO;
+        }
+    }
+    
+    if (self.state.stage == SPUUserUpdateStageInstalling) {
+        // We're going to be relaunching pretty instantaneously
+        self.installButton.title = SULocalizedString(@"Install and Relaunch", nil);
         
-        [self.window.contentView addConstraint:skipButtonToReleaseNotesContainerConstraint];
-        
-        [self.automaticallyInstallUpdatesButton removeFromSuperview];
+        // We should be explicit that the update will be installed on quit
+        self.laterButton.title = SULocalizedString(@"Install on Quit", @"Alternate title for 'Remind Me Later' button when downloaded updates can be resumed");
     }
 
-    if ([self.updateItem isCriticalUpdate]) {
-        self.skipButton.enabled = NO;
+    if (self.updateItem.criticalUpdate && !self.updateItem.majorUpgrade) {
+        self.skipButton.hidden = YES;
+        self.laterButton.hidden = YES;
+    }
+    
+    // Reminding user later doesn't make sense when automatic update checks are off
+    if (![self.host boolForKey:SUEnableAutomaticChecksKey]) {
+        self.laterButton.hidden = YES;
     }
 
     [self.window center];
@@ -226,7 +398,7 @@ static NSString *const SUUpdateAlertTouchBarIndentifier = @"" SPARKLE_BUNDLE_IDE
 
 - (BOOL)windowShouldClose:(NSNotification *) __unused note
 {
-	[self endWithSelection:SURemindMeLaterChoice];
+	[self endWithSelection:SPUUserUpdateChoiceDismiss];
 	return YES;
 }
 
@@ -237,7 +409,18 @@ static NSString *const SUUpdateAlertTouchBarIndentifier = @"" SPARKLE_BUNDLE_IDE
 
 - (NSString *)titleText
 {
-    return [NSString stringWithFormat:SULocalizedString(@"A new version of %@ is available!", nil), [self.host name]];
+    if (self.updateItem.criticalUpdate)
+    {
+        return [NSString stringWithFormat:SULocalizedString(@"An important update to %@ is ready to install", nil), [self.host name]];
+    }
+    else if (self.state.stage == SPUUserUpdateStageDownloaded || self.state.stage == SPUUserUpdateStageInstalling)
+    {
+        return [NSString stringWithFormat:SULocalizedString(@"A new version of %@ is ready to install!", nil), [self.host name]];
+    }
+    else
+    {
+        return [NSString stringWithFormat:SULocalizedString(@"A new version of %@ is available!", nil), [self.host name]];
+    }
 }
 
 - (NSString *)descriptionText
@@ -252,91 +435,37 @@ static NSString *const SUUpdateAlertTouchBarIndentifier = @"" SPARKLE_BUNDLE_IDE
         [self.versionDisplayer formatVersion:&updateItemVersion andVersion:&hostVersion];
     }
 
-    // We display a slightly different summary depending on if it's an "info-only" item or not
+    // We display a different summary depending on if it's an "info-only" item, or a "critical update" item, or if we've already downloaded the update and just need to relaunch
     NSString *finalString = nil;
 
-    if (self.updateItem.isInformationOnlyUpdate) {
+    if (self.updateItem.informationOnlyUpdate) {
         finalString = [NSString stringWithFormat:SULocalizedString(@"%@ %@ is now available--you have %@. Would you like to learn more about this update on the web?", @"Description text for SUUpdateAlert when the update informational with no download."), self.host.name, updateItemVersion, hostVersion];
+    } else if (self.updateItem.criticalUpdate) {
+        if (self.state.stage == SPUUserUpdateStageNotDownloaded) {
+            finalString = [NSString stringWithFormat:SULocalizedString(@"%@ %@ is now available--you have %@. This is an important update; would you like to download it now?", @"Description text for SUUpdateAlert when the critical update is downloadable."), self.host.name, updateItemVersion, hostVersion];
+        } else {
+            finalString = [NSString stringWithFormat:SULocalizedString(@"%1$@ %2$@ has been downloaded and is ready to use! This is an important update; would you like to install it and relaunch %1$@ now?", @"Description text for SUUpdateAlert when the critical update has already been downloaded and ready to install."), self.host.name, updateItemVersion];
+        }
     } else {
-        finalString = [NSString stringWithFormat:SULocalizedString(@"%@ %@ is now available--you have %@. Would you like to download it now?", @"Description text for SUUpdateAlert when the update is downloadable."), self.host.name, updateItemVersion, hostVersion];
+        if (self.state.stage == SPUUserUpdateStageNotDownloaded) {
+            finalString = [NSString stringWithFormat:SULocalizedString(@"%@ %@ is now available--you have %@. Would you like to download it now?", @"Description text for SUUpdateAlert when the update is downloadable."), self.host.name, updateItemVersion, hostVersion];
+        } else {
+            finalString = [NSString stringWithFormat:SULocalizedString(@"%1$@ %2$@ has been downloaded and is ready to use! Would you like to install it and relaunch %1$@ now?", @"Description text for SUUpdateAlert when the update has already been downloaded and ready to install."), self.host.name, updateItemVersion];
+        }
     }
     return finalString;
 }
 
-- (void)webView:(WebView *)sender didFinishLoadForFrame:frame
-{
-    if ([frame parentFrame] == nil) {
-        self.webViewFinishedLoading = YES;
-        [self.releaseNotesSpinner setHidden:YES];
-        [sender display]; // necessary to prevent weird scroll bar artifacting
-    }
-}
-
-- (void)webView:(WebView *)__unused sender decidePolicyForNavigationAction:(NSDictionary *)__unused actionInformation request:(NSURLRequest *)request frame:(WebFrame *)__unused frame decisionListener:(id<WebPolicyDecisionListener>)listener
-{
-    NSURL *requestURL = request.URL;
-    NSString *scheme = requestURL.scheme;
-    BOOL whitelistedSafe = [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] || [requestURL.absoluteString isEqualToString:@"about:blank"];
-
-    // Do not allow redirects to dangerous protocols such as file://
-    if (!whitelistedSafe) {
-        SULog(SULogLevelDefault, @"Blocked display of %@ URL which may be dangerous", scheme);
-        [listener ignore];
-        return;
-    }
-
-    if (self.webViewFinishedLoading) {
-        if (requestURL) {
-            [[NSWorkspace sharedWorkspace] openURL:requestURL];
-        }
-
-        [listener ignore];
-    }
-    else {
-        [listener use];
-    }
-}
-
-// Clean up the contextual menu.
-- (NSArray *)webView:(WebView *)__unused sender contextMenuItemsForElement:(NSDictionary *)__unused element defaultMenuItems:(NSArray *)defaultMenuItems
-{
-    NSMutableArray *webViewMenuItems = [defaultMenuItems mutableCopy];
-
-	if (webViewMenuItems)
-	{
-		for (NSMenuItem *menuItem in defaultMenuItems)
-		{
-            NSInteger tag = [menuItem tag];
-
-			switch (tag)
-			{
-                case WebMenuItemTagOpenLinkInNewWindow:
-                case WebMenuItemTagDownloadLinkToDisk:
-                case WebMenuItemTagOpenImageInNewWindow:
-                case WebMenuItemTagDownloadImageToDisk:
-                case WebMenuItemTagOpenFrameInNewWindow:
-                case WebMenuItemTagGoBack:
-                case WebMenuItemTagGoForward:
-                case WebMenuItemTagStop:
-                case WebMenuItemTagReload:
-                    [webViewMenuItems removeObjectIdenticalTo:menuItem];
-            }
-        }
-    }
-
-    return webViewMenuItems;
-}
-
 - (NSTouchBar *)makeTouchBar
 {
-    NSTouchBar *touchBar = [[NSClassFromString(@"NSTouchBar") alloc] init];
+    NSTouchBar *touchBar = [(NSTouchBar *)[NSClassFromString(@"NSTouchBar") alloc] init];
     touchBar.defaultItemIdentifiers = @[SUUpdateAlertTouchBarIndentifier,];
     touchBar.principalItemIdentifier = SUUpdateAlertTouchBarIndentifier;
     touchBar.delegate = self;
     return touchBar;
 }
 
-- (NSTouchBarItem *)touchBar:(NSTouchBar * __unused)touchBar makeItemForIdentifier:(NSTouchBarItemIdentifier)identifier
+- (NSTouchBarItem *)touchBar:(NSTouchBar * __unused)touchBar makeItemForIdentifier:(NSTouchBarItemIdentifier)identifier API_AVAILABLE(macos(10.12.2))
 {
     if ([identifier isEqualToString:SUUpdateAlertTouchBarIndentifier]) {
         NSCustomTouchBarItem* item = [(NSCustomTouchBarItem *)[NSClassFromString(@"NSCustomTouchBarItem") alloc] initWithIdentifier:identifier];
@@ -347,3 +476,5 @@ static NSString *const SUUpdateAlertTouchBarIndentifier = @"" SPARKLE_BUNDLE_IDE
 }
 
 @end
+
+#endif

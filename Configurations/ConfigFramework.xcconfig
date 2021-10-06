@@ -7,7 +7,11 @@ WRAPPER_EXTENSION = framework
 FRAMEWORK_VERSION = A
 INFOPLIST_FILE = Sparkle/Sparkle-Info.plist
 GCC_PREPROCESSOR_DEFINITIONS = $(inherited) BUILDING_SPARKLE=1
-OTHER_LDFLAGS = -Wl,-U,_NSURLQuarantinePropertiesKey
 SKIP_INSTALL = YES
 DEFINES_MODULE = YES
 PRODUCT_BUNDLE_IDENTIFIER = ${SPARKLE_BUNDLE_IDENTIFIER}
+
+// As long as we don't ourselves depend upon any Frameworks that are incompatible
+// with Application Extensions, then we should allow frameworks that require
+// compatibility to be able to link with us.
+APPLICATION_EXTENSION_API_ONLY = YES

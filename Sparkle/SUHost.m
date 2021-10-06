@@ -10,9 +10,12 @@
 #import "SUConstants.h"
 #include <sys/mount.h> // For statfs for isRunningOnReadOnlyVolume
 #import "SULog.h"
+#import "SUSignatures.h"
 
 
 #include "AppKitPrevention.h"
+
+NS_ASSUME_NONNULL_BEGIN
 
 // This class should not rely on AppKit and should also be process independent
 // For example, it should not have code that tests writabilty to somewhere on disk,
@@ -24,8 +27,9 @@
 
 @property (strong, readwrite) NSBundle *bundle;
 @property (nonatomic, readonly) BOOL isMainBundle;
-@property (copy) NSString *defaultsDomain;
+@property (copy, nullable) NSString *defaultsDomain;
 @property (assign) BOOL usesStandardUserDefaults;
+@property (readonly, copy, nullable) NSString *publicDSAKey;
 
 @end
 
@@ -60,7 +64,6 @@
     return self;
 }
 
-
 - (NSString *)description { return [NSString stringWithFormat:@"%@ <%@>", [self class], [self bundlePath]]; }
 
 - (NSString *)bundlePath
@@ -68,7 +71,7 @@
     return [self.bundle bundlePath];
 }
 
-- (NSString *__nonnull)name
+- (NSString * _Nonnull)name
 {
     NSString *name;
 
@@ -85,15 +88,34 @@
     return [[[NSFileManager defaultManager] displayNameAtPath:[self bundlePath]] stringByDeletingPathExtension];
 }
 
-- (NSString *__nonnull)version
+- (BOOL)validVersion
+{
+    return [self isValidVersion:[self _version]];
+}
+
+- (BOOL)isValidVersion:(NSString * _Nullable)version
+{
+    return (version != nil && version.length != 0);
+}
+
+- (NSString * _Nullable)_version
 {
     NSString *version = [self objectForInfoDictionaryKey:(__bridge NSString *)kCFBundleVersionKey];
-    if (!version || [version isEqualToString:@""])
-        [NSException raise:@"SUNoVersionException" format:@"This host (%@) has no %@! This attribute is required.", [self bundlePath], (__bridge NSString *)kCFBundleVersionKey];
+    return ([self isValidVersion:version] ? version : nil);
+}
+
+- (NSString * _Nonnull)version
+{
+    NSString *version = [self _version];
+    if (version == nil) {
+        SULog(SULogLevelError, @"This host (%@) has no %@! This attribute is required.", [self bundlePath], (__bridge NSString *)kCFBundleVersionKey);
+        // Instead of abort()-ing, return an empty string to satisfy the _Nonnull contract.
+        return @"";
+    }
     return version;
 }
 
-- (NSString *__nonnull)displayVersion
+- (NSString * _Nonnull)displayVersion
 {
     NSString *shortVersionString = [self objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     if (shortVersionString)
@@ -109,7 +131,18 @@
     return (statfs_info.f_flags & MNT_RDONLY) != 0;
 }
 
-- (NSString *__nullable)publicDSAKey
+- (BOOL)isRunningTranslocated
+{
+    NSString *path = [self.bundle bundlePath];
+    return [path rangeOfString:@"/AppTranslocation/"].location != NSNotFound;
+}
+
+- (NSString *_Nullable)publicEDKey
+{
+    return [self objectForInfoDictionaryKey:SUPublicEDKeyKey];
+}
+
+- (NSString *_Nullable)publicDSAKey
 {
     // Maybe the key is just a string in the Info.plist.
     NSString *key = [self objectForInfoDictionaryKey:SUPublicDSAKeyKey];
@@ -135,12 +168,17 @@
     return key;
 }
 
-- (NSString * __nullable)publicDSAKeyFileKey
+- (SUPublicKeys *)publicKeys
+{
+    return [[SUPublicKeys alloc] initWithDsa:[self publicDSAKey] ed:[self publicEDKey]];
+}
+
+- (NSString * _Nullable)publicDSAKeyFileKey
 {
     return [self objectForInfoDictionaryKey:SUPublicDSAKeyFileKey];
 }
 
-- (id)objectForInfoDictionaryKey:(NSString *)key
+- (nullable id)objectForInfoDictionaryKey:(NSString *)key
 {
     if (self.isMainBundle) {
         // Common fast path - if we're updating the main bundle, that means our updater and host bundle's lifetime is the same
@@ -161,10 +199,10 @@
 
 - (BOOL)boolForInfoDictionaryKey:(NSString *)key
 {
-    return [[self objectForInfoDictionaryKey:key] boolValue];
+    return [(NSNumber *)[self objectForInfoDictionaryKey:key] boolValue];
 }
 
-- (id)objectForUserDefaultsKey:(NSString *)defaultName
+- (nullable id)objectForUserDefaultsKey:(NSString *)defaultName
 {
     if (!defaultName || !self.defaultsDomain) {
         return nil;
@@ -182,7 +220,7 @@
 }
 
 // Note this handles nil being passed for defaultName, in which case the user default will be removed
-- (void)setObject:(id)value forUserDefaultsKey:(NSString *)defaultName
+- (void)setObject:(nullable id)value forUserDefaultsKey:(NSString *)defaultName
 {
 	if (self.usesStandardUserDefaults)
 	{
@@ -208,7 +246,7 @@
 	}
 	else
 	{
-        value = (BOOL)CFBooleanGetValue((CFBooleanRef)plr);
+        value = CFBooleanGetValue((CFBooleanRef)plr) ? YES : NO;
         CFRelease(plr);
     }
     return value;
@@ -227,7 +265,7 @@
     }
 }
 
-- (id)objectForKey:(NSString *)key {
+- (nullable id)objectForKey:(NSString *)key {
     return [self objectForUserDefaultsKey:key] ? [self objectForUserDefaultsKey:key] : [self objectForInfoDictionaryKey:key];
 }
 
@@ -236,3 +274,5 @@
 }
 
 @end
+
+NS_ASSUME_NONNULL_END

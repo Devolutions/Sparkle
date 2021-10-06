@@ -6,12 +6,15 @@
 //  Copyright 2008 Andy Matuschak. All rights reserved.
 //
 
+#if SPARKLE_BUILD_UI_BITS
+
 #import "SUUpdatePermissionPrompt.h"
+#import "SPUUpdatePermissionRequest.h"
 #import "SUUpdatePermissionResponse.h"
+#import "SULocalizations.h"
 
 #import "SUHost.h"
 #import "SUConstants.h"
-#import "SULocalizations.h"
 #import "SUApplicationInfo.h"
 #import "SUTouchBarForwardDeclarations.h"
 #import "SUTouchBarButtonGroup.h"
@@ -20,17 +23,23 @@ static NSString *const SUUpdatePermissionPromptTouchBarIndentifier = @"" SPARKLE
 
 @interface SUUpdatePermissionPrompt () <NSTouchBarDelegate>
 
-@property (assign) BOOL isShowingMoreInfo;
-@property (assign) BOOL shouldSendProfile;
+@property (nonatomic) BOOL shouldSendProfile;
 
-@property (strong) SUHost *host;
-@property (strong) NSArray *systemProfileInformationArray;
-@property (weak) IBOutlet NSTextField *descriptionTextField;
-@property (weak) IBOutlet NSView *moreInfoView;
-@property (weak) IBOutlet NSButton *moreInfoButton;
-@property (weak) IBOutlet NSTableView *profileTableView;
-@property (weak) IBOutlet NSButton *cancelButton;
-@property (weak) IBOutlet NSButton *checkButton;
+@property (nonatomic) SUHost *host;
+@property (nonatomic) NSArray *systemProfileInformationArray;
+
+@property (nonatomic) IBOutlet NSStackView *stackView;
+@property (nonatomic) IBOutlet NSView *promptView;
+@property (nonatomic) IBOutlet NSView *moreInfoView;
+@property (nonatomic) IBOutlet NSView *placeholderView;
+@property (nonatomic) IBOutlet NSView *responseView;
+@property (nonatomic) IBOutlet NSView *infoChoiceView;
+
+@property (nonatomic) IBOutlet NSButton *cancelButton;
+@property (nonatomic) IBOutlet NSButton *checkButton;
+@property (nonatomic) IBOutlet NSButton *anonymousInfoDisclosureButton;
+
+@property (nonatomic) IBOutlet NSLayoutConstraint *placeholderHeightLayoutConstraint;
 
 @property (nonatomic, readonly) void (^reply)(SUUpdatePermissionResponse *);
 
@@ -39,68 +48,54 @@ static NSString *const SUUpdatePermissionPromptTouchBarIndentifier = @"" SPARKLE
 @implementation SUUpdatePermissionPrompt
 
 @synthesize reply = _reply;
-@synthesize isShowingMoreInfo = _isShowingMoreInfo;
 @synthesize shouldSendProfile = _shouldSendProfile;
-@synthesize host;
-@synthesize systemProfileInformationArray;
-@synthesize descriptionTextField;
-@synthesize moreInfoView;
-@synthesize moreInfoButton;
-@synthesize profileTableView;
-@synthesize cancelButton;
-@synthesize checkButton;
+@synthesize host = _host;
+@synthesize systemProfileInformationArray = _systemProfileInformationArray;
+@synthesize stackView = _stackView;
+@synthesize promptView = _promtView;
+@synthesize moreInfoView = _moreInfoView;
+@synthesize placeholderView = _placeholderView;
+@synthesize responseView = _responseView;
+@synthesize infoChoiceView = _infoChoiceView;
+@synthesize cancelButton = _cancelButton;
+@synthesize checkButton = _checkButton;
+@synthesize anonymousInfoDisclosureButton = _anonymousInfoDisclosureButton;
+@synthesize placeholderHeightLayoutConstraint = _placeholderHeightLayoutConstraint;
 
-- (BOOL)shouldAskAboutProfile
-{
-    return [[self.host objectForInfoDictionaryKey:SUEnableSystemProfilingKey] boolValue];
-}
-
-- (instancetype)initWithHost:(SUHost *)aHost systemProfile:(NSArray *)profile reply:(void (^)(SUUpdatePermissionResponse *))reply
+- (instancetype)initPromptWithHost:(SUHost *)theHost request:(SPUUpdatePermissionRequest *)request reply:(void (^)(SUUpdatePermissionResponse *))reply
 {
     self = [super initWithWindowNibName:@"SUUpdatePermissionPrompt"];
-	if (self)
-	{
+    if (self)
+    {
         _reply = reply;
-        host = aHost;
-        self.isShowingMoreInfo = NO;
-        self.shouldSendProfile = [self shouldAskAboutProfile];
-        systemProfileInformationArray = profile;
+        _host = theHost;
+        _shouldSendProfile = [self shouldAskAboutProfile];
+        _systemProfileInformationArray = request.systemProfile;
         [self setShouldCascadeWindows:NO];
+    } else {
+        assert(false);
     }
     return self;
 }
 
-+ (void)promptWithHost:(SUHost *)host systemProfile:(NSArray *)profile reply:(void (^)(SUUpdatePermissionResponse *))reply
+- (BOOL)shouldAskAboutProfile
 {
-    // If this is a background application we need to focus it in order to bring the prompt
-    // to the user's attention. Otherwise the prompt would be hidden behind other applications and
-    // the user would not know why the application was paused.
-	if ([SUApplicationInfo isBackgroundApplication:[NSApplication sharedApplication]]) {
-        [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
-    }
-
-    if (![NSApp modalWindow]) { // do not prompt if there is is another modal window on screen
-        SUUpdatePermissionPrompt *prompt = [[[self class] alloc] initWithHost:host systemProfile:profile reply:reply];
-        NSWindow *window = [prompt window];
-        if (window) {
-            [NSApp runModalForWindow:window];
-        }
-    }
+    return [(NSNumber *)[self.host objectForInfoDictionaryKey:SUEnableSystemProfilingKey] boolValue];
 }
 
 - (NSString *)description { return [NSString stringWithFormat:@"%@ <%@>", [self class], [self.host bundlePath]]; }
 
 - (void)windowDidLoad
 {
-	if (![self shouldAskAboutProfile])
-	{
-        NSRect frame = [[self window] frame];
-        frame.size.height -= [self.moreInfoButton frame].size.height;
-        [[self window] setFrame:frame display:YES];
-    } else {
-        // Set the table view's delegate so we can disable row selection.
-        [self.profileTableView setDelegate:(id)self];
-    }
+    [self.window center];
+    
+    self.infoChoiceView.hidden = ![self shouldAskAboutProfile];
+    
+    [self.stackView addArrangedSubview:self.promptView];
+    [self.stackView addArrangedSubview:self.infoChoiceView];
+    [self.stackView addArrangedSubview:self.placeholderView];
+    [self.stackView addArrangedSubview:self.moreInfoView];
+    [self.stackView addArrangedSubview:self.responseView];
 }
 
 - (BOOL)tableView:(NSTableView *) __unused tableView shouldSelectRow:(NSInteger) __unused row { return NO; }
@@ -118,66 +113,58 @@ static NSString *const SUUpdatePermissionPromptTouchBarIndentifier = @"" SPARKLE
 
 - (IBAction)toggleMoreInfo:(id)__unused sender
 {
-    self.isShowingMoreInfo = !self.isShowingMoreInfo;
-
-    NSView *contentView = [[self window] contentView];
-    NSRect contentViewFrame = [contentView frame];
-    NSRect windowFrame = [[self window] frame];
-
-    NSRect profileMoreInfoViewFrame = [self.moreInfoView frame];
-    NSRect profileMoreInfoButtonFrame = [self.moreInfoButton frame];
-    NSRect descriptionFrame = [self.descriptionTextField frame];
-
-	if (self.isShowingMoreInfo)
-	{
-        // Add the subview
-        contentViewFrame.size.height += profileMoreInfoViewFrame.size.height;
-        profileMoreInfoViewFrame.origin.y = profileMoreInfoButtonFrame.origin.y - profileMoreInfoViewFrame.size.height;
-        profileMoreInfoViewFrame.origin.x = descriptionFrame.origin.x;
-        profileMoreInfoViewFrame.size.width = descriptionFrame.size.width;
-
-        windowFrame.size.height += profileMoreInfoViewFrame.size.height;
-        windowFrame.origin.y -= profileMoreInfoViewFrame.size.height;
-
-        [self.moreInfoView setFrame:profileMoreInfoViewFrame];
-        [self.moreInfoView setHidden:YES];
-        [contentView addSubview:self.moreInfoView
-                     positioned:NSWindowBelow
-                     relativeTo:self.moreInfoButton];
+    // Use a placeholder view to unhide/hide before putting the more info view in place
+    // This allows us to animate resizing the more info view in place more easily
+    
+    static const CGFloat TOGGLE_INFO_ANIMATION_DURATION = 0.2;
+    
+    BOOL disclosingInfo = (self.anonymousInfoDisclosureButton.state == NSControlStateValueOn);
+    
+    if (disclosingInfo) {
+        self.placeholderHeightLayoutConstraint.constant = 0.0;
+        self.placeholderView.hidden = NO;
+        
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext * _Nonnull context) {
+            context.duration = TOGGLE_INFO_ANIMATION_DURATION;
+            
+            self.placeholderHeightLayoutConstraint.animator.constant = self.moreInfoView.frame.size.height;
+        } completionHandler:^{
+            self.placeholderView.hidden = YES;
+            self.moreInfoView.hidden = NO;
+        }];
     } else {
-        // Remove the subview
-        [self.moreInfoView setHidden:NO];
-        [self.moreInfoView removeFromSuperview];
-        contentViewFrame.size.height -= profileMoreInfoViewFrame.size.height;
-
-        windowFrame.size.height -= profileMoreInfoViewFrame.size.height;
-        windowFrame.origin.y += profileMoreInfoViewFrame.size.height;
+        self.placeholderHeightLayoutConstraint.constant = self.moreInfoView.frame.size.height;
+        self.moreInfoView.hidden = YES;
+        self.placeholderView.hidden = NO;
+        
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext * _Nonnull context) {
+            context.duration = TOGGLE_INFO_ANIMATION_DURATION;
+            
+            self.placeholderHeightLayoutConstraint.animator.constant = 0.0;
+        } completionHandler:^{
+            self.placeholderView.hidden = YES;
+        }];
     }
-    [[self window] setFrame:windowFrame display:YES animate:YES];
-    [contentView setFrame:contentViewFrame];
-    [contentView setNeedsDisplay:YES];
-    [self.moreInfoView setHidden:!self.isShowingMoreInfo];
 }
 
-- (IBAction)finishPrompt:(id)sender
+- (IBAction)finishPrompt:(NSButton *)sender
 {
     SUUpdatePermissionResponse *response = [[SUUpdatePermissionResponse alloc] initWithAutomaticUpdateChecks:([sender tag] == 1) sendSystemProfile:self.shouldSendProfile];
     self.reply(response);
     
-    [[self window] close];
-    [NSApp stopModal];
+    [self close];
 }
 
 - (NSTouchBar *)makeTouchBar
 {
-    NSTouchBar *touchBar = [[NSClassFromString(@"NSTouchBar") alloc] init];
+    NSTouchBar *touchBar = [(NSTouchBar *)[NSClassFromString(@"NSTouchBar") alloc] init];
     touchBar.defaultItemIdentifiers = @[SUUpdatePermissionPromptTouchBarIndentifier,];
     touchBar.principalItemIdentifier = SUUpdatePermissionPromptTouchBarIndentifier;
     touchBar.delegate = self;
     return touchBar;
 }
 
-- (NSTouchBarItem *)touchBar:(NSTouchBar * __unused)touchBar makeItemForIdentifier:(NSTouchBarItemIdentifier)identifier
+- (NSTouchBarItem *)touchBar:(NSTouchBar * __unused)touchBar makeItemForIdentifier:(NSTouchBarItemIdentifier)identifier API_AVAILABLE(macos(10.12.2))
 {
     if ([identifier isEqualToString:SUUpdatePermissionPromptTouchBarIndentifier]) {
         NSCustomTouchBarItem* item = [(NSCustomTouchBarItem *)[NSClassFromString(@"NSCustomTouchBarItem") alloc] initWithIdentifier:identifier];
@@ -188,3 +175,5 @@ static NSString *const SUUpdatePermissionPromptTouchBarIndentifier = @"" SPARKLE
 }
 
 @end
+
+#endif

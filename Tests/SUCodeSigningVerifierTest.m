@@ -9,9 +9,15 @@
 #import <Foundation/Foundation.h>
 #import <XCTest/XCTest.h>
 #import "SUCodeSigningVerifier.h"
+#import "SUAdHocCodeSigning.h"
 #import "SUFileManager.h"
 
+#if defined(__MAC_10_15)
+// In macOS 10.15 and later, pre-installed apps are installed under the System folder
+#define CALCULATOR_PATH @"/System/Applications/Calculator.app"
+#else
 #define CALCULATOR_PATH @"/Applications/Calculator.app"
+#endif
 
 @interface SUCodeSigningVerifierTest : XCTestCase
 
@@ -29,6 +35,13 @@
 @synthesize invalidSignedAppURL = _invalidSignedAppURL;
 @synthesize calculatorCopyURL = _calculatorCopyURL;
 
++ (NSString *)calculatorApplicationPath
+{
+    NSString *applicationsDirectory = [NSSearchPathForDirectoriesInDomains(NSApplicationDirectory, NSSystemDomainMask, NO) objectAtIndex:0];
+    NSString *calculatorPath = [applicationsDirectory stringByAppendingPathComponent:@"Calculator.app"];
+    return calculatorPath;
+}
+
 - (void)setUp
 {
     [super setUp];
@@ -37,8 +50,8 @@
     NSString *unitTestBundleIdentifier = unitTestBundle.bundleIdentifier;
     NSString *zippedAppURL = [unitTestBundle pathForResource:@"SparkleTestCodeSignApp" ofType:@"zip"];
 
-    SUFileManager *fileManager = [SUFileManager defaultManager];
-
+    SUFileManager *fileManager = [[SUFileManager alloc] init];
+    
     NSError *tempError = nil;
     NSURL *tempDir = [fileManager makeTemporaryDirectoryWithPreferredName:unitTestBundleIdentifier appropriateForDirectoryURL:[NSURL fileURLWithPath:zippedAppURL] error:&tempError];
 
@@ -99,12 +112,13 @@
 
     [[NSFileManager defaultManager] removeItemAtURL:calculatorCopy error:NULL];
 
+    NSString *calculatorPath = [SUCodeSigningVerifierTest calculatorApplicationPath];
     // Make a copy of the signed calculator app so we can match signatures later
     // Matching signatures on ad-hoc signed apps does *not* work
     NSError *copyError = nil;
     // Don't check the return value of this operation - seems like on 10.11 the API can say it fails even though the operation really succeeds,
     // which sounds like some kind of (SIP / attribute?) bug
-    [[NSFileManager defaultManager] copyItemAtURL:[NSURL fileURLWithPath:CALCULATOR_PATH] toURL:calculatorCopy error:&copyError];
+    [[NSFileManager defaultManager] copyItemAtURL:[NSURL fileURLWithPath:calculatorPath] toURL:calculatorCopy error:&copyError];
 
     if (![calculatorCopy checkResourceIsReachableAndReturnError:nil]) {
         XCTFail(@"Copied calculator application does not exist");
@@ -167,22 +181,9 @@
     return success;
 }
 
-- (BOOL)codesignAppURL:(NSURL *)appPath
+- (BOOL)codesignAppURL:(NSURL *)appURL
 {
-    BOOL success = NO;
-    @try
-    {
-        // ad-hoc signing with the dash
-        NSArray *arguments = @[ @"--force", @"--deep", @"--sign", @"-", appPath ];
-        NSTask *task = [NSTask launchedTaskWithLaunchPath:@"/usr/bin/codesign" arguments:arguments];
-        [task waitUntilExit];
-        success = (task.terminationStatus == 0);
-    }
-    @catch (NSException *exception)
-    {
-        NSLog(@"exception: %@", exception);
-    }
-    return success;
+    return [SUAdHocCodeSigning codeSignApplicationAtPath:appURL.path];
 }
 
 - (void)testUnsignedApp
@@ -205,7 +206,8 @@
 
 - (void)testValidSignedCalculatorApp
 {
-    NSURL *appPath = [NSURL fileURLWithPath:CALCULATOR_PATH];
+    NSString *calculatorPath = [SUCodeSigningVerifierTest calculatorApplicationPath];
+    NSURL *appPath = [NSURL fileURLWithPath:calculatorPath];
     XCTAssertTrue([SUCodeSigningVerifier bundleAtURLIsCodeSigned:appPath], @"App expected to be code signed");
 
     NSError *error = nil;
@@ -215,23 +217,26 @@
 
 - (void)testValidMatchingSelf
 {
+    NSString *calculatorPath = [SUCodeSigningVerifierTest calculatorApplicationPath];
     NSError *error = nil;
-    NSURL *appPath = [NSURL fileURLWithPath:CALCULATOR_PATH];
+    NSURL *appPath = [NSURL fileURLWithPath:calculatorPath];
 
     XCTAssertTrue([SUCodeSigningVerifier codeSignatureAtBundleURL:appPath matchesSignatureAtBundleURL:appPath error:&error], @"Our valid signed app expected to having matching signature to itself");
 }
 
 - (void)testValidMatching
 {
+    NSString *calculatorPath = [SUCodeSigningVerifierTest calculatorApplicationPath];
     // We can't test our own app because matching with ad-hoc signed apps understandably does not succeed
     NSError *error = nil;
-    NSURL *appPath = [NSURL fileURLWithPath:CALCULATOR_PATH];
+    NSURL *appPath = [NSURL fileURLWithPath:calculatorPath];
     XCTAssertTrue([SUCodeSigningVerifier codeSignatureAtBundleURL:appPath matchesSignatureAtBundleURL:self.calculatorCopyURL error:&error], @"The calculator app is expected to have matching identity signature to its altered copy");
 }
 
 - (void)testInvalidMatching
 {
-    NSURL *appPath = [NSURL fileURLWithPath:CALCULATOR_PATH];
+    NSString *calculatorPath = [SUCodeSigningVerifierTest calculatorApplicationPath];
+    NSURL *appPath = [NSURL fileURLWithPath:calculatorPath];
     NSError *error = nil;
     XCTAssertFalse([SUCodeSigningVerifier codeSignatureAtBundleURL:appPath matchesSignatureAtBundleURL:self.validSignedAppURL error:&error], @"Calculator app bundle expected to have different signature than our valid signed app");
 }
